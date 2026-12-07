@@ -586,6 +586,18 @@ fn parse_auth() {
 }
 
 #[test]
+fn parse_ccc() {
+    let input = "CCC\r\n";
+    assert_eq!(parse(input), Ok(Command::Ccc));
+
+    let input = "ccc\r\n";
+    assert_eq!(parse(input), Ok(Command::Ccc));
+
+    let input = "CCC extra\r\n";
+    assert_eq!(parse(input), Err(ParseError::from(ParseErrorKind::InvalidCommand)));
+}
+
+#[test]
 fn parse_rest() {
     struct Test {
         input: &'static str,

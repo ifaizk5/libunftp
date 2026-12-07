@@ -28,7 +28,7 @@ const DATA_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 struct DataTlsPolicy {
     ftps_mode: FtpsConfig,
     session_reuse: FtpsSessionReuse,
-    cmd_tls: bool,
+    cmd_tls_established: bool,
     control_cert_chain: Option<Vec<unftp_core::auth::ClientCert>>,
 }
 
@@ -604,19 +604,18 @@ where
         mut socket: TcpStream,
         tls_config: Arc<rustls::ServerConfig>,
         session_reuse: FtpsSessionReuse,
-        cmd_tls: bool,
+        cmd_tls_established: bool,
         control_cert_chain: Option<Vec<unftp_core::auth::ClientCert>>,
         logger: &slog::Logger,
     ) -> Result<tokio_rustls::server::TlsStream<TcpStream>, DataTlsError> {
         // Defense in depth (PROT P already rejects plaintext control channels under `Required`).
-        // Note: once `CCC` (Clear Command Channel) is implemented, this must check "AUTH TLS
-        // completed on this connection" rather than `!cmd_tls` ("control channel currently
-        // encrypted"), because RFC 4217 §10.2 allows resuming the TLS session of a cleared control
-        // connection.
-        if session_reuse == FtpsSessionReuse::Required && !cmd_tls {
+        // Check whether `AUTH TLS` completed on this control connection rather than whether the
+        // control channel is still encrypted, because RFC 4217 §10.2 allows resuming the TLS
+        // session of a control connection cleared with `CCC`.
+        if session_reuse == FtpsSessionReuse::Required && !cmd_tls_established {
             slog::warn!(
                 logger,
-                "Rejecting data connection: control channel is not using TLS, so session reuse is impossible"
+                "Rejecting data connection: control channel never negotiated TLS, so session reuse is impossible"
             );
             let _ = socket.shutdown().await;
             return Err(DataTlsError::SessionReuseRequired);
@@ -687,7 +686,15 @@ where
             FtpsConfig::Off => Ok(Box::new(MeasuringWriter::new(socket, command)) as Box<dyn AsyncWrite + Send + Unpin + Sync>),
             FtpsConfig::Building { .. } => panic!("Illegal state"),
             FtpsConfig::On { tls_config } => {
-                let tls_stream = Self::accept_tls(socket, tls_config, policy.session_reuse, policy.cmd_tls, policy.control_cert_chain, logger).await?;
+                let tls_stream = Self::accept_tls(
+                    socket,
+                    tls_config,
+                    policy.session_reuse,
+                    policy.cmd_tls_established,
+                    policy.control_cert_chain,
+                    logger,
+                )
+                .await?;
                 Ok(Box::new(MeasuringWriter::new(tls_stream, command)) as Box<dyn AsyncWrite + Send + Unpin + Sync>)
             }
         }
@@ -704,7 +711,15 @@ where
             FtpsConfig::Off => Ok(Box::new(MeasuringReader::new(socket, command)) as Box<dyn AsyncRead + Send + Unpin + Sync>),
             FtpsConfig::Building { .. } => panic!("Illegal state"),
             FtpsConfig::On { tls_config } => {
-                let tls_stream = Self::accept_tls(socket, tls_config, policy.session_reuse, policy.cmd_tls, policy.control_cert_chain, logger).await?;
+                let tls_stream = Self::accept_tls(
+                    socket,
+                    tls_config,
+                    policy.session_reuse,
+                    policy.cmd_tls_established,
+                    policy.control_cert_chain,
+                    logger,
+                )
+                .await?;
                 Ok(Box::new(MeasuringReader::new(tls_stream, command)) as Box<dyn AsyncRead + Send + Unpin + Sync>)
             }
         }
@@ -808,7 +823,7 @@ where
         let tls_policy = DataTlsPolicy {
             ftps_mode,
             session_reuse: session.ftps_session_reuse,
-            cmd_tls: session.cmd_tls,
+            cmd_tls_established: session.cmd_tls.was_established(),
             control_cert_chain: session.cert_chain.clone(),
         };
         let command_executor = DataCommandExecutor {

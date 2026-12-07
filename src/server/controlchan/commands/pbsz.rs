@@ -31,7 +31,12 @@ where
     Storage::Metadata: Metadata,
 {
     #[tracing_attributes::instrument]
-    async fn handle(&self, _args: CommandContext<Storage, User>) -> Result<Reply, ControlChanError> {
+    async fn handle(&self, args: CommandContext<Storage, User>) -> Result<Reply, ControlChanError> {
+        // RFC 4217 section 5: after CCC has been accepted, the server must not accept any more
+        // PBSZ or PROT commands.
+        if args.session.lock().await.cmd_tls.is_cleared() {
+            return Ok(Reply::new(ReplyCode::BadCommandSequence, "PBSZ not allowed after CCC"));
+        }
         Ok(Reply::new(ReplyCode::CommandOkay, "OK"))
     }
 }

@@ -45,7 +45,7 @@ where
                             certificate_chain: session.cert_chain.clone(),
                             password: None,
                             source_ip: session.client_addr().ip(),
-                            command_channel_security: if session.cmd_tls {
+                            command_channel_security: if session.cmd_tls.is_active() {
                                 ChannelEncryptionState::Tls
                             } else {
                                 ChannelEncryptionState::Plaintext

@@ -65,7 +65,7 @@ where
                     format!("user: {}", session.username.as_ref().unwrap()),
                     format!("client addr: {}", session.client_addr()),
                     format!("ftps configured: {}", args.tls_configured),
-                    format!("cmd channel in tls mode: {}", session.cmd_tls),
+                    format!("cmd channel in tls mode: {}", session.cmd_tls.is_active()),
                     format!("data channel in tls mode: {}", session.data_tls),
                     format!("cwd: {}", session.cwd.to_string_lossy()),
                     format!("rename from path: {:?}", session.rename_from),

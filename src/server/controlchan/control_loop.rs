@@ -24,18 +24,28 @@ use crate::{
         },
         failed_logins::FailedLoginsCache,
         ftpserver::options::{FtpsRequired, FtpsSessionReuse, PassiveHost, SharedBinder, SiteCommandHandler, SiteMd5},
-        session::SharedSession,
+        session::{ControlChannelTls, SharedSession},
         shutdown,
         tls::FtpsConfig,
     },
     storage::{ErrorKind, Metadata, StorageBackend},
 };
 use async_trait::async_trait;
+use bytes::{Buf, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use rustls::ServerConnection;
-use std::{collections::HashMap, net::SocketAddr, ops::RangeInclusive, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    net::SocketAddr,
+    ops::RangeInclusive,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
     sync::{
         Mutex,
@@ -45,44 +55,450 @@ use tokio::{
 };
 use tokio_util::codec::{Decoder, Framed};
 
-trait AsyncReadAsyncWriteSendUnpin: AsyncRead + AsyncWrite + Send + Unpin {}
+/// Maximum TLS ciphertext record payload size (RFC 5246 §6.2.3 / RFC 8446 §5.2: 2^14 + 2048).
+const MAX_TLS_RECORD_PAYLOAD: usize = 16384 + 2048;
 
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncReadAsyncWriteSendUnpin for T {}
+/// Maximum number of TLS records consumed while waiting for the peer's `close_notify` alert after
+/// `CCC` before treating the stream as malformed.
+const MAX_SHUTDOWN_TLS_RECORDS: usize = 16;
 
-type ControlChannel = Framed<Box<dyn AsyncReadAsyncWriteSendUnpin>, FtpCodec>;
+/// How long to wait after sending the `200` reply to `CCC` for an active client (such as `lftp`
+/// or `curl --ftp-ssl-ccc-mode active`) to send its TLS `close_notify` first before the server
+/// sends its own `close_notify`.
+///
+/// Waiting briefly serves two purposes:
+/// - Active clients initiate shutdown immediately upon receiving `200`, so the server responds
+///   with `close_notify` right away without coalescing it into the same TCP segment as the `200`
+///   reply (which triggers a known `lftp` bug where `ReceiveResp` treats an immediately following
+///   TLS EOF as "Peer closed connection" before switching to `WAITING_CCC_SHUTDOWN`).
+/// - Passive clients (such as `curl --ftp-ssl-ccc` in its default passive mode) do not send a
+///   client `close_notify` and wait for the server's `close_notify`; once this short window
+///   elapses, the server sends its `close_notify` and finishes the downgrade.
+const CCC_CLIENT_CLOSE_NOTIFY_WAIT: Duration = Duration::from_millis(50);
+
+struct PlainStream {
+    io: TcpStream,
+    read_buf: BytesMut,
+}
+
+impl PlainStream {
+    fn new(io: TcpStream) -> Self {
+        Self { io, read_buf: BytesMut::new() }
+    }
+
+    fn prepend_read_buf(&mut self, mut bytes: BytesMut) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.read_buf.is_empty() {
+            self.read_buf = bytes;
+        } else {
+            bytes.extend_from_slice(&self.read_buf);
+            self.read_buf = bytes;
+        }
+    }
+}
+
+impl AsyncRead for PlainStream {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if !self.read_buf.is_empty() {
+            let n = buf.remaining().min(self.read_buf.len());
+            buf.put_slice(&self.read_buf[..n]);
+            self.read_buf.advance(n);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PlainStream {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+enum DowngradeReadState {
+    InspectNext,
+    ReadingHeader { header: [u8; 5], filled: usize },
+    ReadingRecord { record: Vec<u8>, filled: usize },
+    Plaintext,
+}
+
+/// Control stream wrapper used right after `CCC` once the server has sent `200` and its TLS
+/// `close_notify` alert.
+///
+/// Clients differ in how they finish `CCC` TLS shutdown:
+/// - Active shutdown (`lftp`, `curl --ftp-ssl-ccc-mode active`, RFC 4217 §12.3): the client sends
+///   its own TLS `close_notify` alert and then plaintext FTP commands (possibly pipelined together).
+/// - Passive shutdown (`curl --ftp-ssl-ccc` default): the client waits for the server's
+///   `close_notify` and switches straight to plaintext without sending its own `close_notify`.
+///
+/// This stream inspects the next incoming byte: if it starts a TLS record (content types 20..=23,
+/// which never begin an ASCII FTP command), it reads exactly that TLS record by its 5-byte length
+/// header and feeds it to `rustls` until `close_notify` is received, leaving any immediately
+/// following plaintext FTP command bytes untouched in `plain`. Otherwise it switches immediately
+/// to plaintext and delivers that byte to `FtpCodec`.
+struct DowngradingStream {
+    plain: PlainStream,
+    conn: Option<ServerConnection>,
+    state: DowngradeReadState,
+    records_consumed: usize,
+}
+
+impl DowngradingStream {
+    fn new(plain: PlainStream, conn: ServerConnection) -> Self {
+        Self {
+            plain,
+            conn: Some(conn),
+            state: DowngradeReadState::InspectNext,
+            records_consumed: 0,
+        }
+    }
+
+    /// Drives the TLS-shutdown read state machine until either:
+    /// - the peer's `close_notify` has been consumed (`Ok(PeerShutdown::TlsClosed)`),
+    /// - the peer closed the TCP connection cleanly (`Ok(PeerShutdown::Eof)`), or
+    /// - a non-TLS plaintext byte arrived (`Ok(PeerShutdown::Plaintext)`), which is preserved in
+    ///   `self.plain.read_buf` for `FtpCodec`.
+    async fn wait_for_peer_shutdown(&mut self) -> io::Result<PeerShutdown> {
+        std::future::poll_fn(|cx| self.poll_shutdown_step(cx)).await
+    }
+
+    fn poll_shutdown_step(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<PeerShutdown>> {
+        loop {
+            match &mut self.state {
+                DowngradeReadState::Plaintext => {
+                    return Poll::Ready(Ok(PeerShutdown::TlsClosed));
+                }
+                DowngradeReadState::InspectNext => {
+                    let mut byte = [0u8; 1];
+                    let mut one = ReadBuf::new(&mut byte);
+                    match Pin::new(&mut self.plain).poll_read(cx, &mut one) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Ready(Ok(())) => {
+                            if one.filled().is_empty() {
+                                self.conn = None;
+                                self.state = DowngradeReadState::Plaintext;
+                                return Poll::Ready(Ok(PeerShutdown::Eof));
+                            }
+                            let first = byte[0];
+                            // TLS record content types: ChangeCipherSpec(20), Alert(21),
+                            // Handshake(22), ApplicationData(23).
+                            if (20..=23).contains(&first) {
+                                let mut header = [0u8; 5];
+                                header[0] = first;
+                                self.state = DowngradeReadState::ReadingHeader { header, filled: 1 };
+                            } else {
+                                self.conn = None;
+                                self.state = DowngradeReadState::Plaintext;
+                                self.plain.prepend_read_buf(BytesMut::from(&[first][..]));
+                                return Poll::Ready(Ok(PeerShutdown::Plaintext));
+                            }
+                        }
+                    }
+                }
+                DowngradeReadState::ReadingHeader { header, filled } => {
+                    while *filled < 5 {
+                        let mut slice_buf = ReadBuf::new(&mut header[*filled..5]);
+                        match Pin::new(&mut self.plain).poll_read(cx, &mut slice_buf) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Ready(Ok(())) => {
+                                let n = slice_buf.filled().len();
+                                if n == 0 {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "unexpected EOF reading TLS record header during CCC shutdown",
+                                    )));
+                                }
+                                *filled += n;
+                            }
+                        }
+                    }
+                    let version_major = header[1];
+                    let version_minor = header[2];
+                    let payload_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+                    if version_major != 0x03 || version_minor > 0x04 || payload_len > MAX_TLS_RECORD_PAYLOAD {
+                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, "invalid TLS record header during CCC shutdown")));
+                    }
+                    let mut record = vec![0u8; 5 + payload_len];
+                    record[..5].copy_from_slice(header);
+                    self.state = DowngradeReadState::ReadingRecord { record, filled: 5 };
+                }
+                DowngradeReadState::ReadingRecord { record, filled } => {
+                    while *filled < record.len() {
+                        let mut slice_buf = ReadBuf::new(&mut record[*filled..]);
+                        match Pin::new(&mut self.plain).poll_read(cx, &mut slice_buf) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Ready(Ok(())) => {
+                                let n = slice_buf.filled().len();
+                                if n == 0 {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "unexpected EOF reading TLS record payload during CCC shutdown",
+                                    )));
+                                }
+                                *filled += n;
+                            }
+                        }
+                    }
+
+                    let conn = self.conn.as_mut().expect("TLS connection must exist while downgrading");
+                    // Feed only this single TLS record so any plaintext FTP command bytes that
+                    // arrived immediately after close_notify remain untouched in `plain`.
+                    let mut cursor = record.as_slice();
+                    while !cursor.is_empty() {
+                        match conn.read_tls(&mut cursor) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(err) => return Poll::Ready(Err(err)),
+                        }
+                    }
+                    let io_state = match conn.process_new_packets() {
+                        Ok(state) => state,
+                        Err(err) => return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err))),
+                    };
+                    if io_state.plaintext_bytes_to_read() > 0 {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unexpected TLS application data received after CCC",
+                        )));
+                    }
+                    if io_state.peer_has_closed() {
+                        self.state = DowngradeReadState::Plaintext;
+                        return Poll::Ready(Ok(PeerShutdown::TlsClosed));
+                    } else {
+                        self.records_consumed += 1;
+                        if self.records_consumed >= MAX_SHUTDOWN_TLS_RECORDS {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "too many TLS records without close_notify during CCC shutdown",
+                            )));
+                        }
+                        self.state = DowngradeReadState::InspectNext;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn send_server_close_notify(&mut self) -> io::Result<()> {
+        if let Some(conn) = self.conn.as_mut() {
+            conn.send_close_notify();
+            while conn.wants_write() {
+                let mut out = Vec::new();
+                conn.write_tls(&mut out)?;
+                self.plain.write_all(&out).await?;
+            }
+            self.plain.flush().await?;
+        }
+        Ok(())
+    }
+}
+
+enum PeerShutdown {
+    TlsClosed,
+    Plaintext,
+    Eof,
+}
+
+impl AsyncRead for DowngradingStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        if !matches!(this.state, DowngradeReadState::Plaintext) {
+            match this.poll_shutdown_step(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(PeerShutdown::Eof)) => return Poll::Ready(Ok(())),
+                Poll::Ready(Ok(PeerShutdown::TlsClosed | PeerShutdown::Plaintext)) => {
+                    this.conn = None;
+                }
+            }
+        }
+
+        Pin::new(&mut this.plain).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for DowngradingStream {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.plain).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.plain).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.plain.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.plain).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.plain).poll_shutdown(cx)
+    }
+}
+
+enum ControlStream {
+    Plain(PlainStream),
+    Tls(Box<tokio_rustls::server::TlsStream<PlainStream>>),
+    Downgrading(Box<DowngradingStream>),
+}
+
+impl AsyncRead for ControlStream {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            ControlStream::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            ControlStream::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+            ControlStream::Downgrading(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ControlStream {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            ControlStream::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            ControlStream::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+            ControlStream::Downgrading(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            ControlStream::Plain(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            ControlStream::Tls(stream) => Pin::new(stream.as_mut()).poll_write_vectored(cx, bufs),
+            ControlStream::Downgrading(stream) => Pin::new(stream.as_mut()).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            ControlStream::Plain(stream) => stream.is_write_vectored(),
+            ControlStream::Tls(stream) => stream.is_write_vectored(),
+            ControlStream::Downgrading(stream) => stream.is_write_vectored(),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            ControlStream::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            ControlStream::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+            ControlStream::Downgrading(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            ControlStream::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            ControlStream::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+            ControlStream::Downgrading(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+type ControlChannel = Framed<ControlStream, FtpCodec>;
+
+enum ControlChannelTransition {
+    None,
+    UpgradeToTls,
+    DowngradeToPlaintext,
+}
 
 /// Runs the server side of the TLS handshake on the control connection after the 234 reply to
 /// `AUTH TLS`. Returns the secured connection and the client's certificate chain, if it sent one.
 ///
 /// Bytes the client sent after the `AUTH TLS` line that the codec has already read (the start of
 /// the handshake, sent together with the command) are handed to the TLS acceptor, not dropped.
-async fn accept_tls(
-    channel: ControlChannel,
-    ftps_config: &FtpsConfig,
-) -> std::io::Result<(Box<dyn AsyncReadAsyncWriteSendUnpin>, Option<Vec<unftp_core::auth::ClientCert>>)> {
+async fn accept_tls(channel: ControlChannel, ftps_config: &FtpsConfig) -> io::Result<(ControlStream, Option<Vec<unftp_core::auth::ClientCert>>)> {
     let acceptor: tokio_rustls::TlsAcceptor = match ftps_config {
         FtpsConfig::On { tls_config } => tls_config.clone().into(),
         _ => panic!("Could not create TLS acceptor. Illegal program state"),
     };
     let parts = channel.into_parts();
-    if parts.read_buf.is_empty() {
-        Ok(secured(acceptor.accept(parts.io).await?))
-    } else {
-        let (read, write) = tokio::io::split(parts.io);
-        let io = tokio::io::join(std::io::Cursor::new(parts.read_buf).chain(read), write);
-        Ok(secured(acceptor.accept(io).await?))
-    }
-}
-
-fn secured<IO>(stream: tokio_rustls::server::TlsStream<IO>) -> (Box<dyn AsyncReadAsyncWriteSendUnpin>, Option<Vec<unftp_core::auth::ClientCert>>)
-where
-    IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-{
+    let mut plain = match parts.io {
+        ControlStream::Plain(plain) => plain,
+        ControlStream::Tls(_) | ControlStream::Downgrading(_) => {
+            return Err(io::Error::other("control channel is already using or leaving TLS"));
+        }
+    };
+    plain.prepend_read_buf(parts.read_buf);
+    let stream = acceptor.accept(plain).await?;
     let connection: &ServerConnection = stream.get_ref().1;
     let cert_chain = connection
         .peer_certificates()
         .map(|certs| certs.iter().map(|c| unftp_core::auth::ClientCert(c.as_ref().to_vec())).collect());
-    (Box::new(stream), cert_chain)
+    Ok((ControlStream::Tls(Box::new(stream)), cert_chain))
+}
+
+/// Shuts down TLS on the control connection after the 200 reply to `CCC` has been flushed,
+/// leaving the underlying TCP socket open for plaintext FTP commands (RFC 4217 §5).
+async fn downgrade_tls(channel: ControlChannel) -> io::Result<ControlStream> {
+    let parts = channel.into_parts();
+    if !parts.read_buf.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected buffered TLS data after CCC command"));
+    }
+    let tls_stream = match parts.io {
+        ControlStream::Tls(stream) => stream,
+        ControlStream::Plain(_) | ControlStream::Downgrading(_) => {
+            return Err(io::Error::other("cannot downgrade plaintext control channel"));
+        }
+    };
+    let (plain, mut conn) = tls_stream.into_inner();
+    let io_state = conn.process_new_packets().map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    if io_state.plaintext_bytes_to_read() > 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected buffered TLS plaintext after CCC command",
+        ));
+    }
+
+    let mut downgrading = DowngradingStream::new(plain, conn);
+    if io_state.peer_has_closed() {
+        downgrading.send_server_close_notify().await?;
+        return Ok(ControlStream::Plain(downgrading.plain));
+    }
+
+    match tokio::time::timeout(CCC_CLIENT_CLOSE_NOTIFY_WAIT, downgrading.wait_for_peer_shutdown()).await {
+        Ok(Ok(PeerShutdown::TlsClosed)) => {
+            downgrading.send_server_close_notify().await?;
+            Ok(ControlStream::Plain(downgrading.plain))
+        }
+        Ok(Ok(PeerShutdown::Plaintext | PeerShutdown::Eof)) => Ok(ControlStream::Plain(downgrading.plain)),
+        Ok(Err(err)) => Err(err),
+        Err(_) => {
+            // Peer did not initiate TLS shutdown first (e.g. passive CCC mode or server-first
+            // shutdown): send our close_notify now without shutting down the TCP socket, and let
+            // DowngradingStream consume any client close_notify that follows.
+            downgrading.send_server_close_notify().await?;
+            Ok(ControlStream::Downgrading(Box::new(downgrading)))
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -224,7 +640,7 @@ where
     };
 
     let codec = FtpCodec::new();
-    let cmd_and_reply_stream: Framed<Box<dyn AsyncReadAsyncWriteSendUnpin>, FtpCodec> = codec.framed(Box::new(tcp_stream));
+    let cmd_and_reply_stream: ControlChannel = codec.framed(ControlStream::Plain(PlainStream::new(tcp_stream)));
     let (mut reply_sink, mut command_source) = cmd_and_reply_stream.split();
 
     reply_sink.send(Reply::new(ReplyCode::ServiceReady, config.greeting)).await?;
@@ -286,21 +702,34 @@ where
                     }
 
                     let auth_tls = matches!(event, Event::Command(Command::Auth { protocol: AuthParam::Tls }));
-
-                    // TODO: Handle Event::InternalMsg(InternalMsg::PlaintextControlChannel)
+                    let clear_cmd_chan = matches!(event, Event::Command(Command::Ccc));
 
                     let handle_result = match event_chain.handle(event).await {
                         Err(e) => Err(e),
                         Ok(reply) => {
-                            let start_tls = auth_tls
+                            let transition = if auth_tls
                                 && matches!(
                                     reply,
                                     Reply::CodeAndMsg {
                                         code: ReplyCode::AuthOkayNoDataNeeded,
                                         ..
                                     }
-                                );
-                            reply_sink.send(reply).await.map(|()| start_tls)
+                                ) {
+                                ControlChannelTransition::UpgradeToTls
+                            } else if clear_cmd_chan
+                                && matches!(
+                                    reply,
+                                    Reply::CodeAndMsg {
+                                        code: ReplyCode::CommandOkay,
+                                        ..
+                                    }
+                                )
+                            {
+                                ControlChannelTransition::DowngradeToPlaintext
+                            } else {
+                                ControlChannelTransition::None
+                            };
+                            reply_sink.send(reply).await.map(|()| transition)
                         }
                     };
 
@@ -309,8 +738,8 @@ where
                             slog::warn!(logger, "Event handler chain error: {:?}. Closing control connection", chan_err);
                             return;
                         }
-                        Ok(false) => {}
-                        Ok(true) => {
+                        Ok(ControlChannelTransition::None) => {}
+                        Ok(ControlChannelTransition::UpgradeToTls) => {
                             // The 234 reply to AUTH TLS is out and the client starts the TLS
                             // handshake right after reading it, so TLS starts here, before
                             // anything else is read from the plain connection.
@@ -331,6 +760,28 @@ where
                             command_source = src;
 
                             if let Err(chan_err) = event_chain.handle(Event::InternalMsg(ControlChanMsg::SecureControlChannel)).await {
+                                slog::warn!(logger, "Event handler chain error: {:?}. Closing control connection", chan_err);
+                                return;
+                            }
+                        }
+                        Ok(ControlChannelTransition::DowngradeToPlaintext) => {
+                            // The 200 reply to CCC is out over TLS; shut down the TLS layer on
+                            // the socket while leaving the underlying TCP stream open in plaintext
+                            // (RFC 4217 §5).
+                            slog::info!(logger, "Downgrading control channel to plaintext after CCC");
+                            let channel = reply_sink.reunite(command_source).expect("halves of the same control channel");
+                            let io = match downgrade_tls(channel).await {
+                                Ok(downgraded) => downgraded,
+                                Err(err) => {
+                                    slog::warn!(logger, "Closing control channel. Could not downgrade from TLS: {}", err);
+                                    return;
+                                }
+                            };
+                            let (sink, src) = FtpCodec::new().framed(io).split();
+                            reply_sink = sink;
+                            command_source = src;
+
+                            if let Err(chan_err) = event_chain.handle(Event::InternalMsg(ControlChanMsg::PlaintextControlChannel)).await {
                                 slog::warn!(logger, "Event handler chain error: {:?}. Closing control connection", chan_err);
                                 return;
                             }
@@ -429,12 +880,12 @@ where
             ExitControlLoop => Ok(Reply::none()),
             SecureControlChannel => {
                 let mut session = self.session.lock().await;
-                session.cmd_tls = true;
+                session.cmd_tls = ControlChannelTls::Active;
                 Ok(Reply::none())
             }
             PlaintextControlChannel => {
                 let mut session = self.session.lock().await;
-                session.cmd_tls = false;
+                session.cmd_tls = ControlChannelTls::Cleared;
                 Ok(Reply::none())
             }
             MkDirSuccess { path } => Ok(Reply::new_with_string(ReplyCode::DirCreated, path)),

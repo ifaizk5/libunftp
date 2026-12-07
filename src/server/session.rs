@@ -52,6 +52,32 @@ pub enum SessionState {
     WaitCmd,
 }
 
+// Tracks the TLS lifecycle on the control channel across `AUTH TLS` and `CCC`.
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub enum ControlChannelTls {
+    // Control channel has never been upgraded to TLS.
+    Plain,
+    // Control channel is currently protected with TLS (`AUTH TLS` completed).
+    Active,
+    // Control channel was upgraded via `AUTH TLS` and later downgraded to plaintext via `CCC`
+    // (RFC 4217 section 5).
+    Cleared,
+}
+
+impl ControlChannelTls {
+    pub fn is_active(self) -> bool {
+        self == Self::Active
+    }
+
+    pub fn was_established(self) -> bool {
+        matches!(self, Self::Active | Self::Cleared)
+    }
+
+    pub fn is_cleared(self) -> bool {
+        self == Self::Cleared
+    }
+}
+
 // The session shared via an asynchronous lock
 pub type SharedSession<S, U> = Arc<tokio::sync::Mutex<Session<S, U>>>;
 
@@ -100,8 +126,8 @@ where
     pub ftps_config: FtpsConfig,
     // Controls whether TLS data connections must resume the control connection's TLS session.
     pub ftps_session_reuse: FtpsSessionReuse,
-    // True if the command channel is in secure mode at the moment. Changed by AUTH and CCC commands.
-    pub cmd_tls: bool,
+    // TLS lifecycle state of the command channel. Changed by AUTH and CCC commands.
+    pub cmd_tls: ControlChannelTls,
     // True if the data channel is in secure mode at the moment. Changed by the PROT command.
     pub data_tls: bool,
     // True if metrics for prometheus are updated.
@@ -145,7 +171,7 @@ where
             state: SessionState::New,
             ftps_config: FtpsConfig::Off,
             ftps_session_reuse: FtpsSessionReuse::default(),
-            cmd_tls: false,
+            cmd_tls: ControlChannelTls::Plain,
             data_tls: false,
             collect_metrics: false,
             start_pos: 0,

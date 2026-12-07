@@ -38,7 +38,7 @@ where
                 Event::Command(Command::User { .. }) | Event::Command(Command::Pass { .. }) => {
                     let is_tls = async {
                         let session = self.session.lock().await;
-                        session.cmd_tls
+                        session.cmd_tls.is_active()
                     }
                     .await;
                     match is_tls {
@@ -51,10 +51,13 @@ where
             (FtpsRequired::Accounts, event) => {
                 let (is_tls, username) = async {
                     let session = self.session.lock().await;
-                    (session.cmd_tls, session.username.clone())
+                    (session.cmd_tls.is_active(), session.username.clone())
                 }
                 .await;
                 match (is_tls, event) {
+                    (true, Event::Command(Command::Ccc)) if username.as_deref().is_some_and(|u| u != "anonymous") => {
+                        Ok(Reply::new(ReplyCode::FtpsRequired, "Cannot downgrade connection, TLS enforced."))
+                    }
                     (true, event) => self.next.handle(event).await,
                     (false, Event::Command(Command::User { username })) => {
                         if is_anonymous_user(&username[..])? {

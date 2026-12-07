@@ -733,3 +733,468 @@ async fn data_tls_requirement_covers_setup_transfers_and_downgrades() {
         .unwrap();
     }
 }
+
+async fn start_ephemeral_server(server: libunftp::Server<Filesystem, unftp_core::auth::DefaultUser>) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Arc::new(server);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let server = Arc::clone(&server);
+            tokio::spawn(async move {
+                let _ = server.service(stream).await;
+            });
+        }
+    });
+    addr
+}
+
+/// Reads an FTP reply that may span multiple lines (`NNN-...` terminated by `NNN ...`).
+fn read_reply_block(stream: &mut impl Read) -> std::io::Result<String> {
+    let first = read_line(stream)?;
+    if first.len() >= 4 && first.as_bytes()[3] == b'-' {
+        let end_prefix = format!("{} ", &first[..3]);
+        let mut all = first;
+        loop {
+            let line = read_line(stream)?;
+            let done = line.starts_with(&end_prefix);
+            all.push_str(&line);
+            if done {
+                return Ok(all);
+            }
+        }
+    }
+    Ok(first)
+}
+
+/// Drains the server's TLS `close_notify` alert so the client observes clean TLS EOF without
+/// closing the underlying TCP socket.
+fn expect_server_close_notify(tls: &mut ClientConnection, stream: &mut TcpStream) {
+    let mut channel = rustls::Stream::new(tls, stream);
+    let mut buf = [0u8; 64];
+    let n = channel.read(&mut buf).expect("expected clean TLS close_notify from server");
+    assert_eq!(n, 0, "expected TLS EOF after CCC 200 reply, got {n} bytes");
+}
+
+fn plain_cmd(stream: &mut TcpStream, command: &str) -> String {
+    stream.write_all(format!("{command}\r\n").as_bytes()).unwrap();
+    read_line(stream).unwrap()
+}
+
+fn plain_pasv(stream: &mut TcpStream) -> SocketAddr {
+    let reply = plain_cmd(stream, "PASV");
+    assert!(reply.starts_with("227"), "PASV reply: {reply:?}");
+    parse_pasv(&reply)
+}
+
+fn plain_ctrl_tls_stor(stream: &mut TcpStream, filename: &str, data: &[u8], data_config: Arc<ClientConfig>) -> String {
+    let data_addr = plain_pasv(stream);
+    let mut data_tcp = TcpStream::connect(data_addr).unwrap();
+    data_tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    data_tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    let prelim = plain_cmd(stream, &format!("STOR {filename}"));
+    assert!(prelim.starts_with("150"), "STOR prelim reply: {prelim:?}");
+
+    let mut data_tls = ClientConnection::new(data_config, ServerName::try_from("localhost").unwrap()).unwrap();
+    {
+        let mut tls_stream = rustls::Stream::new(&mut data_tls, &mut data_tcp);
+        let _ = tls_stream.write_all(data);
+        let _ = tls_stream.flush();
+        tls_stream.conn.send_close_notify();
+        let _ = tls_stream.flush();
+        let mut drain = [0u8; 64];
+        let _ = tls_stream.read(&mut drain);
+    }
+    drop(data_tcp);
+
+    read_line(stream).unwrap()
+}
+
+fn plain_ctrl_tls_download(stream: &mut TcpStream, command: &str, data_config: Arc<ClientConfig>) -> (String, Vec<u8>) {
+    let data_addr = plain_pasv(stream);
+    let mut data_tcp = TcpStream::connect(data_addr).unwrap();
+    data_tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    data_tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    let prelim = plain_cmd(stream, command);
+    assert!(prelim.starts_with("150"), "{command} prelim reply: {prelim:?}");
+
+    let mut data_tls = ClientConnection::new(data_config, ServerName::try_from("localhost").unwrap()).unwrap();
+    let mut out = Vec::new();
+    {
+        let mut tls_stream = rustls::Stream::new(&mut data_tls, &mut data_tcp);
+        let _ = tls_stream.read_to_end(&mut out);
+    }
+    drop(data_tcp);
+
+    let final_reply = read_line(stream).unwrap();
+    (final_reply, out)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ccc_active_shutdown_preserves_protected_transfers_and_session_reuse() {
+    for (name, tls_flags, client_versions) in [
+        ("ccc_active_tls12", TlsFlags::V1_2 | TlsFlags::RESUMPTION_SESS_ID, TLS12_ONLY),
+        ("ccc_active_tls13", TlsFlags::V1_3 | TlsFlags::RESUMPTION_TICKETS, TLS13_ONLY),
+    ] {
+        let root = TempRoot::new(name);
+        let root_path = root.0.clone();
+        let server = ServerBuilder::new(Box::new(move || Filesystem::new(root_path.clone()).unwrap()))
+            .greeting("Welcome CCC test")
+            .ftps(CERTS, KEY)
+            .ftps_tls_flags(tls_flags)
+            .ftps_session_reuse(FtpsSessionReuse::Required)
+            .build()
+            .unwrap();
+        let addr = start_ephemeral_server(server).await;
+
+        let check_root = root.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let addr_str = addr.to_string();
+            let cfg = client_config_for(client_versions, true);
+            let mut client = FtpsControlClient::connect_and_login(&addr_str, cfg.clone());
+
+            let ccc_reply = client.cmd("CCC");
+            assert!(ccc_reply.starts_with("200"), "{name}: CCC reply: {ccc_reply:?}");
+
+            // Server sends TLS close_notify; client completes bidirectional TLS shutdown.
+            expect_server_close_notify(&mut client.tls, &mut client.stream);
+            client.tls.send_close_notify();
+            while client.tls.wants_write() {
+                client.tls.write_tls(&mut client.stream).unwrap();
+            }
+            client.stream.flush().unwrap();
+
+            let mut plain = client.stream;
+
+            // Plaintext commands work on the cleared control channel.
+            assert!(plain_cmd(&mut plain, "NOOP").starts_with("200"));
+            assert!(plain_cmd(&mut plain, "PWD").starts_with("257"));
+
+            // STAT reflects cmd_tls = false and data_tls = true.
+            plain.write_all(b"STAT\r\n").unwrap();
+            let stat = read_reply_block(&mut plain).unwrap();
+            assert!(stat.contains("cmd channel in tls mode: false"), "{name}: STAT: {stat:?}");
+            assert!(stat.contains("data channel in tls mode: true"), "{name}: STAT: {stat:?}");
+
+            // RFC 4217 §5: CCC on plaintext returns 533; PBSZ and PROT are disallowed after CCC;
+            // AUTH TLS is also rejected after CCC.
+            assert!(plain_cmd(&mut plain, "CCC").starts_with("533"));
+            assert!(plain_cmd(&mut plain, "PBSZ 0").starts_with("503"));
+            assert!(plain_cmd(&mut plain, "PROT C").starts_with("503"));
+            assert!(plain_cmd(&mut plain, "PROT P").starts_with("503"));
+            assert!(plain_cmd(&mut plain, "AUTH TLS").starts_with("534"));
+
+            // Protected data transfers resume the control connection's TLS session even after CCC.
+            let payload = b"hello after CCC\n";
+            let stor_reply = plain_ctrl_tls_stor(&mut plain, "after_ccc.txt", payload, cfg.clone());
+            assert!(stor_reply.starts_with("226"), "{name}: STOR reply: {stor_reply:?}");
+
+            let (list_reply, list_body) = plain_ctrl_tls_download(&mut plain, "LIST", cfg.clone());
+            assert!(list_reply.starts_with("226"), "{name}: LIST reply: {list_reply:?}");
+            assert!(String::from_utf8_lossy(&list_body).contains("after_ccc.txt"));
+
+            let (retr_reply, retr_body) = plain_ctrl_tls_download(&mut plain, "RETR after_ccc.txt", cfg.clone());
+            assert!(retr_reply.starts_with("226"), "{name}: RETR reply: {retr_reply:?}");
+            assert_eq!(retr_body, payload);
+
+            // Non-resumed data connection is still rejected with 522 after CCC.
+            let no_resume_cfg = client_config_for(client_versions, false);
+            let rejected = plain_ctrl_tls_stor(&mut plain, "stolen.txt", b"nope", no_resume_cfg);
+            assert!(rejected.starts_with("522"), "{name}: non-resumed STOR reply: {rejected:?}");
+            assert!(!check_root.join("stolen.txt").exists());
+
+            // Cross-session TLS session theft is still rejected with 522 after CCC.
+            let attacker_cfg = client_config_for(client_versions, true);
+            let _attacker = FtpsControlClient::connect_tls_only(&addr_str, attacker_cfg.clone());
+            let (stolen_reply, stolen_data) = plain_ctrl_tls_download(&mut plain, "RETR after_ccc.txt", attacker_cfg);
+            assert!(stolen_reply.starts_with("522"), "{name}: stolen RETR reply: {stolen_reply:?}");
+            assert!(stolen_data.is_empty());
+
+            // Legitimate resumed transfer still succeeds afterwards.
+            let (final_reply, final_body) = plain_ctrl_tls_download(&mut plain, "RETR after_ccc.txt", cfg);
+            assert!(final_reply.starts_with("226"), "{name}: final RETR reply: {final_reply:?}");
+            assert_eq!(final_body, payload);
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ccc_active_shutdown_handles_pipelined_and_fragmented_close_notify() {
+    for (name, tls_flags, client_versions) in [
+        ("ccc_pipe_tls12", TlsFlags::V1_2 | TlsFlags::RESUMPTION_SESS_ID, TLS12_ONLY),
+        ("ccc_pipe_tls13", TlsFlags::V1_3 | TlsFlags::RESUMPTION_TICKETS, TLS13_ONLY),
+    ] {
+        let root = TempRoot::new(name);
+        let root_path = root.0.clone();
+        let server = ServerBuilder::new(Box::new(move || Filesystem::new(root_path.clone()).unwrap()))
+            .ftps(CERTS, KEY)
+            .ftps_tls_flags(tls_flags)
+            .build()
+            .unwrap();
+        let addr = start_ephemeral_server(server).await;
+
+        tokio::task::spawn_blocking(move || {
+            let addr_str = addr.to_string();
+
+            // 1. Client initiates TLS shutdown immediately after reading 200 (like lftp and
+            //    `curl --ftp-ssl-ccc-mode active`), pipelining plaintext NOOP right after its
+            //    close_notify, then drains the server's close_notify before reading the plaintext
+            //    NOOP reply.
+            let mut client_first = FtpsControlClient::connect_and_login(&addr_str, client_config_for(client_versions, true));
+            assert!(client_first.cmd("CCC").starts_with("200"));
+            client_first.tls.send_close_notify();
+            let mut combined = Vec::new();
+            while client_first.tls.wants_write() {
+                client_first.tls.write_tls(&mut combined).unwrap();
+            }
+            combined.extend_from_slice(b"NOOP\r\n");
+            client_first.stream.write_all(&combined).unwrap();
+            client_first.stream.flush().unwrap();
+            // Note: because the server responds with close_notify followed by the plaintext NOOP
+            // reply, reading the server's exact 5-byte-framed close_notify record keeps the
+            // plaintext NOOP reply intact on the TCP stream.
+            let mut hdr = [0u8; 5];
+            client_first.stream.read_exact(&mut hdr).unwrap();
+            assert!((20..=23).contains(&hdr[0]), "{name}: expected TLS close_notify record, got {hdr:?}");
+            let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+            let mut rec = vec![0u8; 5 + len];
+            rec[..5].copy_from_slice(&hdr);
+            client_first.stream.read_exact(&mut rec[5..]).unwrap();
+            client_first.tls.read_tls(&mut rec.as_slice()).unwrap();
+            let io_state = client_first.tls.process_new_packets().unwrap();
+            assert!(io_state.peer_has_closed(), "{name}: expected server close_notify");
+            let noop_reply = read_line(&mut client_first.stream).unwrap();
+            assert!(noop_reply.starts_with("200"), "{name}: client-first pipelined NOOP reply: {noop_reply:?}");
+            assert!(plain_cmd(&mut client_first.stream, "PWD").starts_with("257"));
+
+            // 2. Server-first shutdown: client waits for server close_notify, then pipelines its
+            //    own close_notify and plaintext NOOP in a single write.
+            let mut client = FtpsControlClient::connect_and_login(&addr_str, client_config_for(client_versions, true));
+            assert!(client.cmd("CCC").starts_with("200"));
+            expect_server_close_notify(&mut client.tls, &mut client.stream);
+
+            client.tls.send_close_notify();
+            let mut combined = Vec::new();
+            while client.tls.wants_write() {
+                client.tls.write_tls(&mut combined).unwrap();
+            }
+            combined.extend_from_slice(b"NOOP\r\n");
+            client.stream.write_all(&combined).unwrap();
+            client.stream.flush().unwrap();
+
+            let noop_reply = read_line(&mut client.stream).unwrap();
+            assert!(noop_reply.starts_with("200"), "{name}: pipelined NOOP reply: {noop_reply:?}");
+            assert!(plain_cmd(&mut client.stream, "PWD").starts_with("257"));
+
+            // 3. Client dribbles its TLS close_notify one byte at a time, then sends plaintext NOOP.
+            let mut client2 = FtpsControlClient::connect_and_login(&addr_str, client_config_for(client_versions, true));
+            assert!(client2.cmd("CCC").starts_with("200"));
+            expect_server_close_notify(&mut client2.tls, &mut client2.stream);
+
+            client2.tls.send_close_notify();
+            let mut close_record = Vec::new();
+            while client2.tls.wants_write() {
+                client2.tls.write_tls(&mut close_record).unwrap();
+            }
+            for byte in close_record {
+                client2.stream.write_all(&[byte]).unwrap();
+                client2.stream.flush().unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(plain_cmd(&mut client2.stream, "NOOP").starts_with("200"));
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ccc_passive_shutdown_without_client_close_notify_continues_in_plaintext() {
+    for (name, tls_flags, client_versions) in [
+        ("ccc_passive_tls12", TlsFlags::V1_2 | TlsFlags::RESUMPTION_SESS_ID, TLS12_ONLY),
+        ("ccc_passive_tls13", TlsFlags::V1_3 | TlsFlags::RESUMPTION_TICKETS, TLS13_ONLY),
+    ] {
+        let root = TempRoot::new(name);
+        std::fs::write(root.0.join("passive.txt"), b"passive ccc ok").unwrap();
+        let root_path = root.0.clone();
+        let server = ServerBuilder::new(Box::new(move || Filesystem::new(root_path.clone()).unwrap()))
+            .ftps(CERTS, KEY)
+            .ftps_tls_flags(tls_flags)
+            .ftps_session_reuse(FtpsSessionReuse::Required)
+            .build()
+            .unwrap();
+        let addr = start_ephemeral_server(server).await;
+
+        tokio::task::spawn_blocking(move || {
+            let cfg = client_config_for(client_versions, true);
+            let mut client = FtpsControlClient::connect_and_login(&addr.to_string(), cfg.clone());
+            assert!(client.cmd("CCC").starts_with("200"));
+
+            // Passive CCC mode (default in curl): read server's close_notify, do NOT send a client
+            // close_notify, and switch directly to plaintext commands.
+            expect_server_close_notify(&mut client.tls, &mut client.stream);
+            let mut plain = client.stream;
+
+            assert!(plain_cmd(&mut plain, "NOOP").starts_with("200"));
+            let (retr_reply, body) = plain_ctrl_tls_download(&mut plain, "RETR passive.txt", cfg);
+            assert!(retr_reply.starts_with("226"), "{name}: RETR reply: {retr_reply:?}");
+            assert_eq!(body, b"passive ccc ok");
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ccc_enforces_auth_tls_policy_and_error_replies() {
+    use libunftp::options::FtpsRequired;
+
+    // 1. Server without TLS returns 502 to CCC.
+    let root_plain = TempRoot::new("ccc_no_tls");
+    let root_plain_path = root_plain.0.clone();
+    let plain_server = ServerBuilder::new(Box::new(move || Filesystem::new(root_plain_path.clone()).unwrap()))
+        .build()
+        .unwrap();
+    let plain_addr = start_ephemeral_server(plain_server).await;
+
+    // 2. Server with TLS optional: unauthenticated CCC -> 530; plaintext CCC -> 533; duplicate AUTH -> 534;
+    //    CCC without PROT P -> plaintext data transfer works.
+    let root_opt = TempRoot::new("ccc_optional");
+    std::fs::write(root_opt.0.join("clear.txt"), b"clear data").unwrap();
+    let root_opt_path = root_opt.0.clone();
+    let opt_server = ServerBuilder::new(Box::new(move || Filesystem::new(root_opt_path.clone()).unwrap()))
+        .ftps(CERTS, KEY)
+        .ftps_required(FtpsRequired::None, FtpsRequired::None)
+        .build()
+        .unwrap();
+    let opt_addr = start_ephemeral_server(opt_server).await;
+
+    // 3. Server with FtpsRequired::All on control channel rejects CCC with 534.
+    let root_all = TempRoot::new("ccc_req_all");
+    let root_all_path = root_all.0.clone();
+    let all_server = ServerBuilder::new(Box::new(move || Filesystem::new(root_all_path.clone()).unwrap()))
+        .ftps(CERTS, KEY)
+        .ftps_required(FtpsRequired::All, FtpsRequired::None)
+        .build()
+        .unwrap();
+    let all_addr = start_ephemeral_server(all_server).await;
+
+    // 4. Server with FtpsRequired::Accounts rejects CCC for accounts with 534, allows anonymous.
+    let root_acc = TempRoot::new("ccc_req_accounts");
+    let root_acc_path = root_acc.0.clone();
+    let acc_server = ServerBuilder::new(Box::new(move || Filesystem::new(root_acc_path.clone()).unwrap()))
+        .ftps(CERTS, KEY)
+        .ftps_required(FtpsRequired::Accounts, FtpsRequired::None)
+        .build()
+        .unwrap();
+    let acc_addr = start_ephemeral_server(acc_server).await;
+
+    tokio::task::spawn_blocking(move || {
+        // 1. Plain server -> 502.
+        let mut s = TcpStream::connect(plain_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert!(read_line(&mut s).unwrap().starts_with("220"));
+        assert!(plain_cmd(&mut s, "USER anonymous").starts_with("331"));
+        assert!(plain_cmd(&mut s, "PASS test").starts_with("230"));
+        assert!(plain_cmd(&mut s, "CCC").starts_with("502"));
+
+        // 2a. Unauthenticated CCC over TLS -> 530, channel stays TLS; duplicate AUTH TLS -> 534.
+        let mut c = FtpsControlClient::connect_tls_only(&opt_addr.to_string(), client_config());
+        assert!(c.cmd("CCC").starts_with("530"));
+        assert!(c.cmd("AUTH TLS").starts_with("534"));
+        assert!(c.cmd("NOOP").starts_with("200"));
+
+        // 2b. Plaintext login on TLS-capable server -> CCC returns 533 and stays plaintext.
+        let mut s = TcpStream::connect(opt_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert!(read_line(&mut s).unwrap().starts_with("220"));
+        assert!(plain_cmd(&mut s, "USER anonymous").starts_with("331"));
+        assert!(plain_cmd(&mut s, "PASS test").starts_with("230"));
+        assert!(plain_cmd(&mut s, "CCC").starts_with("533"));
+        assert!(plain_cmd(&mut s, "NOOP").starts_with("200"));
+
+        // 2c. AUTH TLS -> login -> CCC (no PROT P) -> plaintext data transfer works.
+        let mut c = FtpsControlClient::connect_tls_only(&opt_addr.to_string(), client_config());
+        assert!(c.cmd("USER anonymous").starts_with("331"));
+        assert!(c.cmd("PASS test").starts_with("230"));
+        assert!(c.cmd("CCC").starts_with("200"));
+        expect_server_close_notify(&mut c.tls, &mut c.stream);
+        let mut plain = c.stream;
+        let data_addr = plain_pasv(&mut plain);
+        let mut data = TcpStream::connect(data_addr).unwrap();
+        data.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert!(plain_cmd(&mut plain, "RETR clear.txt").starts_with("150"));
+        let mut body = Vec::new();
+        data.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"clear data");
+        assert!(read_line(&mut plain).unwrap().starts_with("226"));
+
+        // 3. FtpsRequired::All -> CCC rejected with 534, control channel remains TLS.
+        let mut c = FtpsControlClient::connect_and_login(&all_addr.to_string(), client_config());
+        assert!(c.cmd("CCC").starts_with("534"));
+        assert!(c.cmd("NOOP").starts_with("200"));
+
+        // 4a. FtpsRequired::Accounts + non-anonymous user -> CCC rejected with 534, stays TLS.
+        let mut c = FtpsControlClient::connect_tls_only(&acc_addr.to_string(), client_config());
+        assert!(c.cmd("USER alice").starts_with("331"));
+        assert!(c.cmd("PASS test").starts_with("230"));
+        assert!(c.cmd("CCC").starts_with("534"));
+        assert!(c.cmd("NOOP").starts_with("200"));
+
+        // 4b. FtpsRequired::Accounts + anonymous user -> CCC succeeds with 200.
+        let mut c = FtpsControlClient::connect_and_login(&acc_addr.to_string(), client_config());
+        assert!(c.cmd("CCC").starts_with("200"));
+        expect_server_close_notify(&mut c.tls, &mut c.stream);
+        let mut plain = c.stream;
+        assert!(plain_cmd(&mut plain, "NOOP").starts_with("200"));
+        // Switching to a non-anonymous user over the now-plaintext channel is still blocked.
+        assert!(plain_cmd(&mut plain, "USER alice").starts_with("534"));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ccc_closes_connection_on_unexpected_tls_app_data_after_ccc() {
+    let root = TempRoot::new("ccc_bad_tls_data");
+    let root_path = root.0.clone();
+    let server = ServerBuilder::new(Box::new(move || Filesystem::new(root_path.clone()).unwrap()))
+        .ftps(CERTS, KEY)
+        .build()
+        .unwrap();
+    let addr = start_ephemeral_server(server).await;
+
+    tokio::task::spawn_blocking(move || {
+        let mut client = FtpsControlClient::connect_and_login(&addr.to_string(), client_config());
+        assert!(client.cmd("CCC").starts_with("200"));
+        expect_server_close_notify(&mut client.tls, &mut client.stream);
+
+        // Violate RFC 4217 §5 by sending an encrypted TLS application record instead of
+        // close_notify or plaintext.
+        {
+            let mut channel = rustls::Stream::new(&mut client.tls, &mut client.stream);
+            channel.write_all(b"NOOP\r\n").unwrap();
+            channel.flush().unwrap();
+        }
+
+        // Server rejects the TLS application data and closes the connection.
+        let mut buf = [0u8; 256];
+        let mut saw_close = false;
+        for _ in 0..4 {
+            match client.stream.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    saw_close = true;
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+        assert!(saw_close, "expected server to close control connection after TLS app data post-CCC");
+    })
+    .await
+    .unwrap();
+}

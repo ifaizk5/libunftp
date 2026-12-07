@@ -45,17 +45,24 @@ where
 {
     #[tracing_attributes::instrument]
     async fn handle(&self, args: CommandContext<Storage, User>) -> Result<Reply, ControlChanError> {
-        match (args.tls_configured, self.param.clone()) {
-            (true, ProtParam::Clear) => {
-                let mut session = args.session.lock().await;
+        if !args.tls_configured {
+            return Ok(Reply::new(ReplyCode::CommandNotImplemented, "TLS/SSL not configured"));
+        }
+
+        // RFC 4217 section 5: after CCC has been accepted, the server must not accept any more
+        // PBSZ or PROT commands; subsequent data transfers keep the current PROT setting.
+        let mut session = args.session.lock().await;
+        if session.cmd_tls.is_cleared() {
+            return Ok(Reply::new(ReplyCode::BadCommandSequence, "PROT not allowed after CCC"));
+        }
+
+        match self.param.clone() {
+            ProtParam::Clear => {
                 session.data_tls = false;
                 Ok(Reply::new(ReplyCode::CommandOkay, "PROT OK. Switching data channel to plaintext"))
             }
-            (true, ProtParam::Private) => {
-                let mut session = args.session.lock().await;
-                // Note: once `CCC` is implemented, this should check whether `AUTH TLS` completed
-                // on this control connection rather than `!session.cmd_tls` (RFC 4217 §10.2).
-                if session.ftps_session_reuse == FtpsSessionReuse::Required && !session.cmd_tls {
+            ProtParam::Private => {
+                if session.ftps_session_reuse == FtpsSessionReuse::Required && !session.cmd_tls.was_established() {
                     return Ok(Reply::new(
                         ReplyCode::FtpsRequired,
                         "PROT P requires TLS on the control channel when session reuse is required",
@@ -64,8 +71,7 @@ where
                 session.data_tls = true;
                 Ok(Reply::new(ReplyCode::CommandOkay, "PROT OK. Securing data channel"))
             }
-            (true, _) => Ok(Reply::new(ReplyCode::CommandNotImplementedForParameter, "PROT S/E not implemented")),
-            (false, _) => Ok(Reply::new(ReplyCode::CommandNotImplemented, "TLS/SSL not configured")),
+            _ => Ok(Reply::new(ReplyCode::CommandNotImplementedForParameter, "PROT S/E not implemented")),
         }
     }
 }
