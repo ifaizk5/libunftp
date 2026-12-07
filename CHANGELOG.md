@@ -2,7 +2,7 @@
 
 ### Unreleased
 
-- unftp-auth-jsonfile: [#620](https://github.com/Cloudinvoke/libunftp/issues/620) Match `allowed_ip_ranges` for an IPv4 client
+- unftp-auth-jsonfile: [#636](https://github.com/Cloudinvoke/libunftp/pull/636) Match `allowed_ip_ranges` for an IPv4 client
   of a dual-stack listener (`[::]`), whose address arrives IPv4-mapped (`::ffff:a.b.c.d`). It was refused with
   `IpDisallowed`.
 - **BREAKING**: [#621](https://github.com/Cloudinvoke/libunftp/pull/621) Enforce TLS session reuse on FTPS data connections by default to prevent data
